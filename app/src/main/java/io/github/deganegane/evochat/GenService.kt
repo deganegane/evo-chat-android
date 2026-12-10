@@ -50,6 +50,7 @@ class GenService : Service() {
     }
 
     private val jobs = ConcurrentHashMap<String, Job>()
+    private val askedApproval = HashSet<String>()
     @Volatile private var worker: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -99,6 +100,17 @@ class GenService : Service() {
         while (jobs.isNotEmpty()) {
             for (job in jobs.values.toList()) {
                 val st = poll(job)
+                val appr = st?.optString("approval") ?: ""
+                if (appr.isNotEmpty() && !MainActivity.inForeground && askedApproval.add(job.id)) {
+                    getSystemService(NotificationManager::class.java).notify(("a" + job.id).hashCode(),
+                        Notification.Builder(this, CH_DONE)
+                            .setSmallIcon(R.drawable.ic_notif)
+                            .setContentTitle("EVO čeka tvoje odobrenje")
+                            .setContentText(appr)
+                            .setAutoCancel(true)
+                            .setContentIntent(openAppIntent())
+                            .build())
+                } else if (appr.isEmpty()) askedApproval.remove(job.id)
                 val tooOld = System.currentTimeMillis() - job.started > 45 * 60_000
                 if (st != null && (st.optBoolean("done") || st.optBoolean("gone")) || tooOld) {
                     jobs.remove(job.id)

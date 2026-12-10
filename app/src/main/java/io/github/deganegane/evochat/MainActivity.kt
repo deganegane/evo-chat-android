@@ -18,7 +18,13 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.view.WindowManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
@@ -66,6 +72,9 @@ class MainActivity : Activity() {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var ttsQueue: String? = null
+    private val ttsPending = ArrayList<(TextToSpeech) -> Unit>()
+    private var recognizer: SpeechRecognizer? = null
+    private var sayCount = 0
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     private val base get() = Prefs.server(this)
@@ -140,7 +149,52 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
+        InboxJob.schedule(this)
         handleIntent(intent)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 2) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startListening()
+            else js("evoNative.heardError()")
+        }
+    }
+
+    private fun js(code: String) = runOnUiThread { web.evaluateJavascript("window.evoNative && $code", null) }
+
+    // ---------------- razgovor uzivo: prepoznavanje govora bez dijaloga ----------------
+    private fun startListening() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) { js("evoNative.heardError()"); return }
+        val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(this).also { rec ->
+            recognizer = rec
+            rec.setRecognitionListener(object : RecognitionListener {
+                override fun onResults(b: Bundle) {
+                    val t = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                    if (t.isBlank()) js("evoNative.heardError()") else js("evoNative.heard(${JSONObject.quote(t)})")
+                }
+                override fun onPartialResults(b: Bundle) {
+                    val t = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                    js("evoNative.heardPartial(${JSONObject.quote(t)})")
+                }
+                override fun onError(error: Int) { js("evoNative.heardError()") }
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+        r.cancel()
+        r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hr-HR")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        })
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -174,6 +228,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         tts?.shutdown()
+        recognizer?.destroy()
         super.onDestroy()
     }
 
@@ -308,33 +363,42 @@ class MainActivity : Activity() {
     }
 
     // ---------------- citanje naglas ----------------
-    private fun speakText(text: String) {
+    private fun withTts(block: (TextToSpeech) -> Unit) {
         val t = tts
-        if (t == null) {
-            ttsQueue = text
-            tts = TextToSpeech(this) { st ->
-                ttsReady = st == TextToSpeech.SUCCESS
-                if (ttsReady) {
-                    val hr = Locale.forLanguageTag("hr-HR")
-                    if (tts!!.isLanguageAvailable(hr) >= TextToSpeech.LANG_AVAILABLE) tts!!.language = hr
-                    tts!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(id: String) {}
-                        override fun onDone(id: String) { if (id == "end") jsSpeakEnded() }
-                        @Deprecated("Deprecated in Java") override fun onError(id: String) { jsSpeakEnded() }
-                        override fun onStop(id: String, interrupted: Boolean) { jsSpeakEnded() }
-                    })
-                    ttsQueue?.let { q -> ttsQueue = null; speakText(q) }
-                } else jsSpeakEnded()
-            }
-            return
+        if (t != null && ttsReady) { block(t); return }
+        ttsPending.add(block)
+        if (t != null) return
+        tts = TextToSpeech(this) { st ->
+            ttsReady = st == TextToSpeech.SUCCESS
+            if (ttsReady) {
+                val hr = Locale.forLanguageTag("hr-HR")
+                if (tts!!.isLanguageAvailable(hr) >= TextToSpeech.LANG_AVAILABLE) tts!!.language = hr
+                tts!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    private fun ended(id: String) {
+                        if (id.startsWith("live")) js("evoNative.said()") else if (id == "end") jsSpeakEnded()
+                    }
+                    override fun onStart(id: String) {}
+                    override fun onDone(id: String) = ended(id)
+                    @Deprecated("Deprecated in Java") override fun onError(id: String) = ended(id)
+                    override fun onStop(id: String, interrupted: Boolean) { if (!id.startsWith("live")) jsSpeakEnded() }
+                })
+                val p = ArrayList(ttsPending); ttsPending.clear()
+                p.forEach { it(tts!!) }
+            } else { ttsPending.clear(); jsSpeakEnded(); js("evoNative.said()") }
         }
-        if (!ttsReady) { ttsQueue = text; return }
+    }
+
+    private fun speakText(text: String) = withTts { t ->
         val max = TextToSpeech.getMaxSpeechInputLength() - 100
         val parts = text.chunked(max)
         parts.forEachIndexed { i, p ->
             t.speak(p, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null,
                 if (i == parts.lastIndex) "end" else "p$i")
         }
+    }
+
+    private fun sayQueued(text: String) = withTts { t ->
+        t.speak(text.take(TextToSpeech.getMaxSpeechInputLength() - 100), TextToSpeech.QUEUE_ADD, null, "live${sayCount++}")
     }
 
     private fun jsSpeakEnded() = runOnUiThread { web.evaluateJavascript("window.evoNative && evoNative.speakEnded()", null) }
@@ -373,6 +437,13 @@ class MainActivity : Activity() {
         @JavascriptInterface fun speak(text: String) = runOnUiThread { speakText(text) }
         @JavascriptInterface fun stopSpeaking() = runOnUiThread { tts?.stop() }
         @JavascriptInterface fun voice() = runOnUiThread { startVoice() }
+        @JavascriptInterface fun listen() = runOnUiThread { startListening() }
+        @JavascriptInterface fun stopListening() = runOnUiThread { recognizer?.cancel() }
+        @JavascriptInterface fun say(text: String) = runOnUiThread { sayQueued(text) }
+        @JavascriptInterface fun keepAwake(on: Boolean) = runOnUiThread {
+            if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
 
         @JavascriptInterface fun jobStarted(id: String, title: String) =
             GenService.start(this@MainActivity, base, id, title)
