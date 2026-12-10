@@ -26,6 +26,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -49,6 +50,7 @@ class MainActivity : Activity() {
         const val ACTION_ASK = "io.github.deganegane.evochat.ASK"
         const val ACTION_VOICE = "io.github.deganegane.evochat.VOICE"
         private const val REQ_VOICE = 11
+        private const val REQ_FILE = 12
         private const val LOCK_AFTER_MS = 60_000L
     }
 
@@ -64,6 +66,7 @@ class MainActivity : Activity() {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var ttsQueue: String? = null
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     private val base get() = Prefs.server(this)
 
@@ -93,7 +96,22 @@ class MainActivity : Activity() {
         }
         web.setBackgroundColor(Color.parseColor("#0E0F0E"))
         web.addJavascriptInterface(Bridge(), "EvoAndroid")
-        web.webChromeClient = WebChromeClient()
+        web.webChromeClient = object : WebChromeClient() {
+            // <input type="file"> u web aplikaciji (dodavanje slika)
+            override fun onShowFileChooser(view: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = cb
+                val pick = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.mode == FileChooserParams.MODE_OPEN_MULTIPLE)
+                }
+                return try {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(Intent.createChooser(pick, "Odaberi sliku"), REQ_FILE); true
+                } catch (_: ActivityNotFoundException) { fileCallback = null; false }
+            }
+        }
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val u = req.url
@@ -206,6 +224,16 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE) {
+            val uris = if (resultCode != RESULT_OK || data == null) null else {
+                val clip = data.clipData
+                if (clip != null) Array(clip.itemCount) { clip.getItemAt(it).uri }
+                else data.data?.let { arrayOf(it) }
+            }
+            fileCallback?.onReceiveValue(uris)
+            fileCallback = null
+            return
+        }
         if (requestCode == REQ_VOICE && resultCode == RESULT_OK) {
             val text = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
             if (!text.isNullOrBlank()) { pendingText = text; pendingSend = true; deliverPending() }
