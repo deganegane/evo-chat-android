@@ -81,6 +81,18 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Ako se aplikacija srusila, pri sljedecem pokretanju pokazi gresku umjesto ponovnog rusenja.
+        val crashFile = File(filesDir, "crash.txt")
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try { crashFile.writeText(android.util.Log.getStackTraceString(e)) } catch (_: Exception) {}
+            prev?.uncaughtException(t, e)
+        }
+        if (crashFile.exists()) {
+            val trace = try { crashFile.readText() } catch (_: Exception) { "" }
+            crashFile.delete()
+            if (trace.isNotBlank()) { showCrash(trace); return }
+        }
         val root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#0E0F0E")) }
         web = WebView(this)
         root.addView(web, FrameLayout.LayoutParams(-1, -1))
@@ -197,19 +209,49 @@ class MainActivity : Activity() {
         })
     }
 
+    private var crashShown = false
+
+    private fun showCrash(trace: String) {
+        crashShown = true
+        val d = resources.displayMetrics.density
+        val pad = (20 * d).toInt()
+        setContentView(android.widget.ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0E0F0E"))
+            setPadding(pad, pad * 3, pad, pad)
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(context).apply {
+                    text = "EVO se prošli put srušio"; setTextColor(Color.parseColor("#ECEFE9")); textSize = 20f
+                    typeface = Typeface.DEFAULT_BOLD
+                })
+                addView(TextView(context).apply {
+                    text = "Pošalji sliku ovog zaslona pa dodirni Nastavi."; setTextColor(Color.parseColor("#8C938A"))
+                    setPadding(0, pad / 2, 0, pad / 2)
+                })
+                addView(Button(context).apply { text = "Nastavi"; setOnClickListener { recreate() } })
+                addView(TextView(context).apply {
+                    text = trace.take(3000); setTextColor(Color.parseColor("#FF7B72")); textSize = 11f
+                    typeface = Typeface.MONOSPACE; setTextIsSelectable(true); setPadding(0, pad / 2, 0, 0)
+                })
+            })
+        })
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        web.saveState(outState)
+        if (!crashShown) web.saveState(outState)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (crashShown) return
         handleIntent(intent)
     }
 
     override fun onStart() {
         super.onStart()
+        if (crashShown) return
         inForeground = true
         GenService.clearDoneNotifications(this)
         if (Prefs.lockEnabled(this) && canAuth() && stoppedAt > 0 &&
@@ -234,6 +276,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (crashShown) { finish(); return }
         if (web.canGoBack()) web.goBack() else moveTaskToBack(true)
     }
 

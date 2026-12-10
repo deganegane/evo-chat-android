@@ -23,13 +23,17 @@ class InboxJob : JobService() {
         fun schedule(c: Context) {
             val sp = c.getSharedPreferences("evo", Context.MODE_PRIVATE)
             if (sp.getLong("inboxSince", 0L) == 0L) sp.edit().putLong("inboxSince", System.currentTimeMillis()).apply()
-            val js = c.getSystemService(JobScheduler::class.java)
-            if (js.getPendingJob(77) != null) return
-            js.schedule(JobInfo.Builder(77, ComponentName(c, InboxJob::class.java))
-                .setPeriodic(15 * 60 * 1000L)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPersisted(true)
-                .build())
+            try {
+                val js = c.getSystemService(JobScheduler::class.java)
+                if (js.getPendingJob(77) != null) return
+                js.schedule(JobInfo.Builder(77, ComponentName(c, InboxJob::class.java))
+                    .setPeriodic(15 * 60 * 1000L)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPersisted(true)
+                    .build())
+            } catch (_: Exception) {
+                // obavijesti o zadacima nisu kriticne: aplikacija mora raditi i bez njih
+            }
         }
     }
 
