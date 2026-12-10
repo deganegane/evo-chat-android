@@ -1,0 +1,361 @@
+package io.github.deganegane.evochat
+
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+
+class MainActivity : Activity() {
+
+    companion object {
+        @Volatile var inForeground = false
+        const val ACTION_ASK = "io.github.deganegane.evochat.ASK"
+        const val ACTION_VOICE = "io.github.deganegane.evochat.VOICE"
+        private const val REQ_VOICE = 11
+        private const val LOCK_AFTER_MS = 60_000L
+    }
+
+    private lateinit var web: WebView
+    private lateinit var lockView: View
+    private var pageReady = false
+    private var pendingText: String? = null
+    private var pendingSend = false
+    private var pendingVoice = false
+    private var locked = false
+    private var authInProgress = false
+    private var stoppedAt = 0L
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var ttsQueue: String? = null
+
+    private val base get() = Prefs.server(this)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#0E0F0E")) }
+        web = WebView(this)
+        root.addView(web, FrameLayout.LayoutParams(-1, -1))
+        lockView = buildLockView()
+        root.addView(lockView, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
+
+        // Rubovi: sadrzaj ne ide ispod statusne trake, navigacije i tipkovnice
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars())
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            WindowInsets.CONSUMED
+        }
+
+        CookieManager.getInstance().apply { setAcceptCookie(true); setAcceptThirdPartyCookies(web, true) }
+        web.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            userAgentString = "$userAgentString EvoAndroid/1"
+        }
+        web.setBackgroundColor(Color.parseColor("#0E0F0E"))
+        web.addJavascriptInterface(Bridge(), "EvoAndroid")
+        web.webChromeClient = WebChromeClient()
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
+                val u = req.url
+                val host = Uri.parse(base).host
+                if (u.host == host || u.scheme == "about" || u.scheme == "data") return false
+                // linkovi na izvore i ostale stranice otvaraju se u pregledniku
+                try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (_: Exception) {}
+                return true
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                pageReady = url.startsWith(base)
+                deliverPending()
+            }
+
+            override fun onReceivedError(view: WebView, req: WebResourceRequest, err: WebResourceError) {
+                if (req.isForMainFrame) showOffline(err.description?.toString() ?: "")
+            }
+        }
+
+        if (savedInstanceState != null) web.restoreState(savedInstanceState) else web.loadUrl(base)
+        locked = Prefs.lockEnabled(this) && canAuth()
+        lockView.visibility = if (locked) View.VISIBLE else View.GONE
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        handleIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        web.saveState(outState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        inForeground = true
+        GenService.clearDoneNotifications(this)
+        if (Prefs.lockEnabled(this) && canAuth() && stoppedAt > 0 &&
+            SystemClock.elapsedRealtime() - stoppedAt > LOCK_AFTER_MS) {
+            locked = true
+            lockView.visibility = View.VISIBLE
+        }
+        if (locked) authenticate()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        inForeground = false
+        stoppedAt = SystemClock.elapsedRealtime()
+    }
+
+    override fun onDestroy() {
+        tts?.shutdown()
+        super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (web.canGoBack()) web.goBack() else moveTaskToBack(true)
+    }
+
+    // ---------------- namjere: dijeljenje, asistent, widget ----------------
+    private fun handleIntent(i: Intent?) {
+        when (i?.action) {
+            Intent.ACTION_SEND -> {
+                val txt = listOfNotNull(i.getStringExtra(Intent.EXTRA_SUBJECT), i.getStringExtra(Intent.EXTRA_TEXT))
+                    .distinct().joinToString("\n")
+                if (txt.isNotBlank()) { pendingText = "$txt\n\n"; pendingSend = false }
+            }
+            Intent.ACTION_ASSIST, Intent.ACTION_VOICE_COMMAND, ACTION_VOICE -> pendingVoice = true
+            ACTION_ASK -> { pendingText = ""; pendingSend = false }
+        }
+        i?.action = null
+        deliverPending()
+    }
+
+    private fun deliverPending() {
+        if (locked) return
+        if (pendingVoice) { pendingVoice = false; startVoice(); return }
+        val t = pendingText ?: return
+        if (!pageReady) return
+        pendingText = null
+        web.evaluateJavascript("window.evoNative && evoNative.prefill(${JSONObject.quote(t)}, $pendingSend)", null)
+    }
+
+    private fun startVoice() {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hr-HR")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Pitaj EVO")
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, REQ_VOICE)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Prepoznavanje govora nije dostupno", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VOICE && resultCode == RESULT_OK) {
+            val text = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!text.isNullOrBlank()) { pendingText = text; pendingSend = true; deliverPending() }
+        }
+    }
+
+    // ---------------- zakljucavanje otiskom ----------------
+    private fun canAuth(): Boolean {
+        val bm = getSystemService(BiometricManager::class.java) ?: return false
+        return bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    private fun authenticate() {
+        if (authInProgress) return
+        if (!canAuth()) { unlock(); return }
+        authInProgress = true
+        BiometricPrompt.Builder(this)
+            .setTitle("EVO Chat")
+            .setSubtitle("Otključaj za nastavak")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+            .build()
+            .authenticate(CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    authInProgress = false; unlock()
+                }
+                override fun onAuthenticationError(code: Int, msg: CharSequence) { authInProgress = false }
+            })
+    }
+
+    private fun unlock() {
+        locked = false
+        lockView.visibility = View.GONE
+        deliverPending()
+    }
+
+    private fun buildLockView(): View {
+        val d = resources.displayMetrics.density
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0E0F0E"))
+            isClickable = true
+            addView(ImageView(context).apply { setImageResource(R.drawable.ic_logo) },
+                LinearLayout.LayoutParams((64 * d).toInt(), (64 * d).toInt()))
+            addView(TextView(context).apply {
+                text = "EVO Chat je zaključan"; setTextColor(Color.parseColor("#ECEFE9")); textSize = 18f
+                typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setPadding(0, (18 * d).toInt(), 0, (18 * d).toInt())
+            })
+            addView(Button(context).apply {
+                text = "Otključaj"; setOnClickListener { authenticate() }
+            })
+        }
+    }
+
+    // ---------------- bez veze ----------------
+    private fun showOffline(reason: String) {
+        pageReady = false
+        val html = """
+            <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>body{margin:0;background:#0e0f0e;color:#ecefe9;font:16px system-ui,sans-serif;display:grid;place-items:center;height:100vh;padding:24px;box-sizing:border-box;text-align:center}
+            p{color:#8c938a;font-size:14px}input{width:100%;padding:12px;border-radius:12px;border:1px solid #2a2e2a;background:#171917;color:#ecefe9;font:inherit;box-sizing:border-box;margin-top:18px}
+            button{width:100%;margin-top:10px;padding:13px;border:0;border-radius:12px;background:#5eead4;color:#0e0f0e;font:600 16px system-ui}
+            .s{background:#171917;color:#ecefe9;border:1px solid #2a2e2a;font-weight:400}</style></head>
+            <body><div style="max-width:340px;width:100%"><h2>Nema veze s EVO-om</h2>
+            <p>Provjeri je li EVO upaljen i ima li mobitel internet.<br><small>${reason.replace("<", "")}</small></p>
+            <button onclick="location.href='${base}'">Pokušaj ponovno</button>
+            <input id="u" value="${base}"><button class="s" onclick="EvoAndroid.setServer(document.getElementById('u').value)">Spremi adresu</button>
+            </div></body></html>""".trimIndent()
+        web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+    }
+
+    // ---------------- citanje naglas ----------------
+    private fun speakText(text: String) {
+        val t = tts
+        if (t == null) {
+            ttsQueue = text
+            tts = TextToSpeech(this) { st ->
+                ttsReady = st == TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    val hr = Locale.forLanguageTag("hr-HR")
+                    if (tts!!.isLanguageAvailable(hr) >= TextToSpeech.LANG_AVAILABLE) tts!!.language = hr
+                    tts!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(id: String) {}
+                        override fun onDone(id: String) { if (id == "end") jsSpeakEnded() }
+                        @Deprecated("Deprecated in Java") override fun onError(id: String) { jsSpeakEnded() }
+                        override fun onStop(id: String, interrupted: Boolean) { jsSpeakEnded() }
+                    })
+                    ttsQueue?.let { q -> ttsQueue = null; speakText(q) }
+                } else jsSpeakEnded()
+            }
+            return
+        }
+        if (!ttsReady) { ttsQueue = text; return }
+        val max = TextToSpeech.getMaxSpeechInputLength() - 100
+        val parts = text.chunked(max)
+        parts.forEachIndexed { i, p ->
+            t.speak(p, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null,
+                if (i == parts.lastIndex) "end" else "p$i")
+        }
+    }
+
+    private fun jsSpeakEnded() = runOnUiThread { web.evaluateJavascript("window.evoNative && evoNative.speakEnded()", null) }
+
+    // ---------------- most prema web aplikaciji ----------------
+    inner class Bridge {
+        @JavascriptInterface fun copy(text: String) = runOnUiThread {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("EVO", text))
+        }
+
+        @JavascriptInterface fun share(text: String) = runOnUiThread {
+            val i = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text) }
+            startActivity(Intent.createChooser(i, "Podijeli"))
+        }
+
+        @JavascriptInterface fun saveFile(name: String, mime: String, content: String) {
+            try {
+                val cv = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "Download/EVO")
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: throw Exception("ne mogu spremiti")
+                contentResolver.openOutputStream(uri)!!.use { it.write(content.toByteArray()) }
+                runOnUiThread { Toast.makeText(this@MainActivity, "Spremljeno u Preuzimanja/EVO: $name", Toast.LENGTH_LONG).show() }
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this@MainActivity, "Greška: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }
+
+        @JavascriptInterface fun openHtml(html: String) {
+            File(cacheDir, "preview.html").writeText(html)
+            runOnUiThread { startActivity(Intent(this@MainActivity, PreviewActivity::class.java)) }
+        }
+
+        @JavascriptInterface fun speak(text: String) = runOnUiThread { speakText(text) }
+        @JavascriptInterface fun stopSpeaking() = runOnUiThread { tts?.stop() }
+        @JavascriptInterface fun voice() = runOnUiThread { startVoice() }
+
+        @JavascriptInterface fun jobStarted(id: String, title: String) =
+            GenService.start(this@MainActivity, base, id, title)
+
+        @JavascriptInterface fun jobFinished(id: String) = GenService.finish(this@MainActivity, id)
+
+        @JavascriptInterface fun isLockEnabled(): Boolean = Prefs.lockEnabled(this@MainActivity)
+        @JavascriptInterface fun setLockEnabled(on: Boolean) = Prefs.setLockEnabled(this@MainActivity, on)
+
+        @JavascriptInterface fun setServer(url: String) = runOnUiThread {
+            if (url.startsWith("http")) { Prefs.setServer(this@MainActivity, url); web.loadUrl(Prefs.server(this@MainActivity)) }
+        }
+    }
+}
