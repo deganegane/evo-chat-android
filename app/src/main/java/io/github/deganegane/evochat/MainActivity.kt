@@ -32,6 +32,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.webkit.CookieManager
+import androidx.core.content.FileProvider
+import java.net.HttpURLConnection
+import java.net.URL
 import android.webkit.ValueCallback
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -117,6 +120,9 @@ class MainActivity : Activity() {
         }
         web.setBackgroundColor(Color.parseColor("#0E0F0E"))
         web.addJavascriptInterface(Bridge(), "EvoAndroid")
+        web.setDownloadListener { url, _, _, mime, _ ->
+            if (url.startsWith("http")) Bridge().saveUrl(url, Uri.parse(url).lastPathSegment ?: "evo", mime ?: "application/octet-stream")
+        }
         web.webChromeClient = object : WebChromeClient() {
             // <input type="file"> u web aplikaciji (dodavanje slika)
             override fun onShowFileChooser(view: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
@@ -447,6 +453,17 @@ class MainActivity : Activity() {
     private fun jsSpeakEnded() = runOnUiThread { web.evaluateJavascript("window.evoNative && evoNative.speakEnded()", null) }
 
     // ---------------- most prema web aplikaciji ----------------
+    /** Preuzmi datoteku s EVO servera s istim kolacicima kao WebView (prijava). */
+    private fun fetchBytes(url: String): ByteArray {
+        val c = URL(url).openConnection() as HttpURLConnection
+        CookieManager.getInstance().getCookie(url)?.let { c.setRequestProperty("Cookie", it) }
+        c.connectTimeout = 15000; c.readTimeout = 120000
+        try {
+            if (c.responseCode !in 200..299) throw Exception("HTTP ${c.responseCode}")
+            return c.inputStream.use { it.readBytes() }
+        } finally { c.disconnect() }
+    }
+
     inner class Bridge {
         @JavascriptInterface fun copy(text: String) = runOnUiThread {
             getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("EVO", text))
@@ -470,6 +487,48 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 runOnUiThread { Toast.makeText(this@MainActivity, "Greška: ${e.message}", Toast.LENGTH_LONG).show() }
             }
+        }
+
+        /** Slika ili video s EVO-a -> Galerija (Pictures/EVO ili Movies/EVO). */
+        @JavascriptInterface fun saveUrl(url: String, name: String, mime: String) {
+            Thread {
+                try {
+                    val data = fetchBytes(url)
+                    val video = mime.startsWith("video")
+                    val cv = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, if (video) "Movies/EVO" else "Pictures/EVO")
+                    }
+                    val col = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    val uri = contentResolver.insert(col, cv) ?: throw Exception("ne mogu spremiti")
+                    contentResolver.openOutputStream(uri)!!.use { it.write(data) }
+                    runOnUiThread { Toast.makeText(this@MainActivity, "Spremljeno u Galeriju (EVO)", Toast.LENGTH_SHORT).show() }
+                } catch (e: Exception) {
+                    runOnUiThread { Toast.makeText(this@MainActivity, "Preuzimanje nije uspjelo: ${e.message}", Toast.LENGTH_LONG).show() }
+                }
+            }.start()
+        }
+
+        /** Slika ili video s EVO-a -> Android izbornik za dijeljenje (Instagram, WhatsApp...). */
+        @JavascriptInterface fun shareUrl(url: String, name: String, mime: String, text: String) {
+            Thread {
+                try {
+                    val dir = File(cacheDir, "share").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
+                    val f = File(dir, name)
+                    f.writeBytes(fetchBytes(url))
+                    val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", f)
+                    val i = Intent(Intent.ACTION_SEND).apply {
+                        type = mime
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        if (text.isNotBlank()) putExtra(Intent.EXTRA_TEXT, text)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    runOnUiThread { startActivity(Intent.createChooser(i, "Podijeli")) }
+                } catch (e: Exception) {
+                    runOnUiThread { Toast.makeText(this@MainActivity, "Dijeljenje nije uspjelo: ${e.message}", Toast.LENGTH_LONG).show() }
+                }
+            }.start()
         }
 
         @JavascriptInterface fun openHtml(html: String) {
