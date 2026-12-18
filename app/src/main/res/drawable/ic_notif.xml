@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Ikona u statusnoj traci i obavijestima: kugla kao na ikoni aplikacije, sa sjajem gore desno -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
-    android:viewportWidth="64" android:viewportHeight="64">
-    
-    <group android:translateX="0" android:translateY="0" android:scaleX="1" android:scaleY="1">
-        <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2.5" android:strokeAlpha="0.7" android:pathData="M14,18L32,12M14,18L32,32M14,18L32,52M14,46L32,12M14,46L32,32M14,46L32,52M32,12L50,32M32,32L50,32M32,52L50,32" />
-        <path android:fillColor="#FFFFFFFF" android:pathData="M9.5,18a4.5,4.5 0,1 0,9.0,0a4.5,4.5 0,1 0,-9.0,0M9.5,46a4.5,4.5 0,1 0,9.0,0a4.5,4.5 0,1 0,-9.0,0M27.5,12a4.5,4.5 0,1 0,9.0,0a4.5,4.5 0,1 0,-9.0,0M26.5,32a5.5,5.5 0,1 0,11.0,0a5.5,5.5 0,1 0,-11.0,0M27.5,52a4.5,4.5 0,1 0,9.0,0a4.5,4.5 0,1 0,-9.0,0M44,32a6,6 0,1 0,12,0a6,6 0,1 0,-12,0" />
-    </group>
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- sjaj gore desno -->
+    <path android:strokeColor="#FFFFFFFF" android:strokeAlpha="0.55" android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M10.2,4.1A9,9 0,0 1,19.9 13.8" />
+    <!-- kugla -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M4.5,13a6.5,6.5 0,1 0,13,0a6.5,6.5 0,1 0,-13,0z" />
 </vector>
