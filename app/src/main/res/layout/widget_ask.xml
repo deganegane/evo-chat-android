@@ -6,10 +6,10 @@
     <LinearLayout android:id="@+id/bar"
         android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
         android:orientation="horizontal" android:gravity="center_vertical" android:paddingStart="10dp">
-        <ImageView android:layout_width="26dp" android:layout_height="26dp" android:src="@drawable/ic_logo"
+        <ImageView android:layout_width="34dp" android:layout_height="34dp" android:src="@drawable/ic_logo"
             android:contentDescription="EVO" />
         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:layout_marginStart="12dp" android:text="Pitaj EVO…" android:textColor="@color/muted"
+            android:layout_marginStart="8dp" android:text="Pitaj EVO…" android:textColor="@color/muted"
             android:textSize="16sp" />
     </LinearLayout>
     <ImageView android:id="@+id/mic"
